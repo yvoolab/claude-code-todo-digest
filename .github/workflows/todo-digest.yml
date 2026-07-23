@@ -1,0 +1,110 @@
+name: TODO Digest
+
+# Nightly email that aggregates the "## TODO" section of .claude/CLAUDE.md
+# (or whatever heading TODO_HEADING matches) across a list of repos into one
+# HTML email, so you don't have to open each repo separately to see what's
+# outstanding. Summarization is done by summarize_todos.py (zero LLM calls,
+# pure regex) -- see that file's header for the exact behavior.
+#
+# Required secrets: RESEND_API_KEY (Resend API key), NOTIFY_EMAIL (recipient),
+#   GH_PAT (repo:read token to fetch .claude/CLAUDE.md from each repo in REPOS)
+# Optional vars (Settings > Secrets and variables > Actions > Variables):
+#   REPOS      - comma-separated "owner/repo" list to scan (else placeholder below)
+#   FROM_EMAIL - sender address passed to Resend (else placeholder below)
+#
+# Timezone note: the cron below fires at a fixed UTC hour. For a specific local
+# time, shift the cron hour, or add a `TZ=Region/City date ...` conversion step
+# ahead of the summarization step (see the source project this was distilled
+# from for that pattern).
+
+on:
+  schedule:
+    - cron: '0 19 * * *'  # 19:00 UTC daily -- adjust the hour for your timezone
+  workflow_dispatch:
+
+env:
+  REPOS: ${{ vars.REPOS || 'your-org/repo-one,your-org/repo-two' }}
+  FROM_EMAIL: ${{ vars.FROM_EMAIL || 'digest@example.com' }}
+
+jobs:
+  send-digest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch and summarize TODOs from each tracked repo
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          set -e
+          : > /tmp/all_todos.md
+          IFS=',' read -ra REPO_LIST <<< "$REPOS"
+          for repo in "${REPO_LIST[@]}"; do
+            if gh api "repos/$repo/contents/.claude/CLAUDE.md" --jq '.content' 2>/dev/null \
+                | base64 -d > /tmp/repo-claude.md 2>/dev/null; then
+              PYTHONIOENCODING=utf-8 python3 summarize_todos.py /tmp/repo-claude.md > /tmp/repo-todos.md
+              if [ -s /tmp/repo-todos.md ]; then
+                echo "" >> /tmp/all_todos.md
+                echo "## $repo" >> /tmp/all_todos.md
+                cat /tmp/repo-todos.md >> /tmp/all_todos.md
+              fi
+            fi
+          done
+
+      - name: Render digest to HTML
+        run: |
+          python3 << 'PYEOF' > /tmp/section.html
+          import re
+          with open("/tmp/all_todos.md") as f:
+              md = f.read().strip()
+          if not md:
+              print("")
+          else:
+              out, in_list = [], False
+              for line in md.split("\n"):
+                  s = line.strip()
+                  if not s:
+                      if in_list: out.append("</ul>"); in_list = False
+                      continue
+                  if s.startswith("## "):
+                      if in_list: out.append("</ul>"); in_list = False
+                      out.append(f"<h2 style='border-bottom:1px solid #ddd;padding-bottom:4px'>{s[3:]}</h2>")
+                  elif s.startswith("- "):
+                      if not in_list: out.append("<ul>"); in_list = True
+                      item = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s[2:])
+                      out.append(f"<li>{item}</li>")
+                  else:
+                      out.append(f"<p>{s}</p>")
+              if in_list: out.append("</ul>")
+              print("\n".join(out))
+          PYEOF
+
+      - name: Send digest email via Resend
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+        run: |
+          HTML=$(cat /tmp/section.html)
+          if [ -z "$HTML" ]; then
+            SUBJECT="TODO Digest - no pending items"
+            HTML="<p>No pending TODOs found across tracked repos.</p>"
+          else
+            ALL=$(grep -c '^- ' /tmp/all_todos.md || true)
+            FOLDED=$(grep -c '^- ▸' /tmp/all_todos.md || true)
+            PENDING=$((ALL - FOLDED))
+            SUBJECT="TODO Digest - ${PENDING} pending item(s)"
+          fi
+
+          python3 -c "
+          import json, sys
+          print(json.dumps({
+            'from': sys.argv[4],
+            'to': sys.argv[1],
+            'subject': sys.argv[2],
+            'html': sys.argv[3]
+          }))" "$NOTIFY_EMAIL" "$SUBJECT" "$HTML" "$FROM_EMAIL" > /tmp/email.json
+
+          curl -s -X POST "https://api.resend.com/emails" \
+            -H "Authorization: Bearer $RESEND_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/email.json
